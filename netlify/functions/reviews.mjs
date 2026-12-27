@@ -11,7 +11,7 @@
 
 import { Marked } from "marked";
 import { renderBlocks, blocksPlainText, BLOCK_STYLES, BLOCK_SCRIPT, frameMarkdownCode } from "./blocks.mjs";
-import { safeOrigin, safeFetchOptions, isPublicHost } from "../lib/safe.mjs";
+import { safeOrigin, safeFetchOptions, isPublicHost, fetchBlob, outboundHeaders, OUTBOUND_USER_AGENT } from "../lib/safe.mjs";
 
 /** The site's appearance toggle, addressed by its contents: update the hash when assets/theme.js changes. */
 const THEME_SCRIPT = "/assets/theme.js?v=4ad6472390";
@@ -40,22 +40,59 @@ export const config = {
   ],
 };
 
+/** What the functions reach the network with. Tests replace them; the site never does. */
+const deps = { fetch: (...args) => globalThis.fetch(...args), resolve: undefined, now: () => Date.now() };
+
 export default async (request, context) => {
   const url = new URL(request.url);
   try {
     if (url.pathname.startsWith("/@")) return await redirectHandle(url);
     const { did, rkey } = context.params;
     if (!isDid(did)) return notFound();
-    if (url.pathname.startsWith("/img/")) return await image(did, context.params.cid);
+    if (url.pathname.startsWith("/img/")) {
+      // Never the site's own fetches: a host can't send the site back to its own picture route. The image CDN's
+      // fetches carry Netlify's User-Agent, not this one.
+      if ((request.headers.get("user-agent") ?? "").includes(OUTBOUND_USER_AGENT)) return refused();
+      return await withRecheck(did, url.hostname, (req) => image(did, context.params.cid, req));
+    }
     if (url.pathname.startsWith("/friend/")) return await friendPage(did);
-    if (url.pathname.startsWith("/.well-known/")) return await publicationURI(did);
-    if (rkey) return await reviewPage(did, rkey);
-    return await publicationPage(did);
+    if (url.pathname.startsWith("/.well-known/")) return await withRecheck(did, url.hostname, () => publicationURI(did));
+    if (rkey) return await withRecheck(did, url.hostname, (req) => reviewPage(did, rkey, req));
+    return await withRecheck(did, url.hostname, (req) => publicationPage(did, req));
   } catch (error) {
     console.error(error);
-    return html(page({ title: "Resenha", body: `<p class="note">This page couldn’t be loaded. Try again in a moment.</p>` }), 502, 60);
+    return html(page({ title: "Resenha", body: `<p class="note">This page couldn’t be loaded. Try again in a moment.</p>` }), 502, FAILED);
   }
 };
+
+/** A reader who moved server keeps a cached DID document naming the old one for a while, and the old server answers
+ *  as if the record were gone. So when an answer is about to be not-found, or a page was built with something
+ *  missing, and the document it used was read more than a minute ago, the document is read once more; only when it
+ *  names another server is the answer built again, once. The new reading is kept with the time it was made, so a
+ *  record that is really gone costs at most one directory request per DID per minute. */
+async function withRecheck(did, host, build) {
+  const req = { host, degraded: false, final: false };
+  const response = await build(req);
+  const failed = (response.status === 404 && !req.final) || req.degraded;
+  if (!failed || !(await serverMoved(did))) return response;
+  return await build({ host, degraded: false, final: false });
+}
+
+/** How old a DID document must be before a failed answer reads it again. */
+const RECHECK_AFTER_MS = 60_000;
+
+/** Whether reading the DID document again finds another server than the cached one. */
+async function serverMoved(did) {
+  const cached = didDocuments.get(did);
+  if (!cached || deps.now() - cached.at < RECHECK_AFTER_MS) return false;
+  const before = await endpointOf(did, cached.doc);
+  const doc = await readDidDocument(did);
+  // Kept even when the read failed, with the old document, so a failing directory isn't asked again for a minute.
+  didDocuments.set(did, { doc: doc ?? cached.doc, at: deps.now() });
+  if (!doc) return false;
+  const after = await endpointOf(did, doc);
+  return Boolean(after) && after !== before;
+}
 
 // MARK: - Routes
 
@@ -69,30 +106,33 @@ async function redirectHandle(url) {
   const tail = rest.filter(Boolean).map(encodeURIComponent).join("/");
   return new Response(null, {
     status: 302,
-    headers: { Location: `/p/${resolved.did}${tail ? `/${tail}` : ""}`, ...cache(300) },
+    headers: { Location: `/p/${resolved.did}${tail ? `/${tail}` : ""}`, ...cache(HANDLE_REDIRECT, resolved.did) },
   });
 }
 
 /** The publication's at:// address, as Standard.site verification expects, in plain text. */
 async function publicationURI(did) {
   const publication = await findPublication(did);
-  if (!publication) return notFound("text/plain");
-  return new Response(publication.uri, { headers: { "Content-Type": "text/plain; charset=utf-8", ...cache(600) } });
+  if (!publication) return notFound("text/plain", did);
+  return new Response(publication.uri, { headers: { "Content-Type": "text/plain; charset=utf-8", ...cache(PAGE, did) } });
 }
 
-async function reviewPage(did, rkey) {
-  if (!/^[A-Za-z0-9._:~-]{1,512}$/.test(rkey)) return notFound();
+async function reviewPage(did, rkey, req) {
+  if (!/^[A-Za-z0-9._:~-]{1,512}$/.test(rkey)) {
+    req.final = true;
+    return notFound("text/html", did);
+  }
   const pds = await pdsFor(did);
-  if (!pds) return notFound();
+  if (!pds) return notFound("text/html", did);
   const record = await json(`${pds}/xrpc/com.atproto.repo.getRecord?repo=${did}&collection=${DOCUMENT}&rkey=${encodeURIComponent(rkey)}`);
   const doc = record?.value;
-  if (!doc?.title) return notFound();
+  if (!doc?.title) return notFound("text/html", did);
   // Only a review in the reader's Resenha publication: any other Standard.site writing of theirs isn't Resenha's
   // to show under its name.
-  if (!(await isResenhaPublication(pds, did, doc.site))) return notFound();
+  if (!(await isResenhaPublication(pds, did, doc.site))) return notFound("text/html", did);
   // The book comes from Resenha's link for the review, when there is one: BookHive's catalogue for the cover and details,
   // the reader's BookHive record for their rating.
-  const [author, link] = await Promise.all([authorOf(did), linkFor(pds, did, record.uri, doc)]);
+  const [author, link] = await Promise.all([authorOf(did), linkFor(pds, did, record.uri, doc, req)]);
   // A book no catalogue holds has no BookHive page: the link's own reference names it, and the reader's
   // Resenha reading record carries the rating.
   // BookHive is asked only about its own IDs: a stand-in (isbn-, resenha-, popfeed-) is no book there.
@@ -103,14 +143,15 @@ async function reviewPage(did, rkey) {
   const address = `${ORIGIN}/p/${did}/${rkey}`;
   // A review with spoilers never puts its opening in previews, whatever its description says.
   const summary = hasSpoilers(doc) ? "This review contains spoilers." : excerpt(doc.description || doc.textContent || plainTextOf(doc), 300);
-  const card = doc.coverImage?.ref?.$link ? blobURL(pds, did, doc.coverImage.ref.$link) : null;
+  // The card picture through the site's own picture route, which finds the reader's server when it's fetched.
+  const card = cardImage(did, doc.coverImage?.ref?.$link);
   const published = doc.publishedAt ? new Date(doc.publishedAt) : null;
   const spoilers = hasSpoilers(doc);
   const lang = link?.langs?.[0];
   const spacing = lineHeightFor(link, doc);
   const gap = paragraphGapFor(link, doc);
   const styles = [spacing ? `--review-line: ${spacing}` : null, gap ? `--review-gap: ${gap}` : null].filter(Boolean).join("; ");
-  const markdown = `<div class="markdown"${lang ? ` lang="${escape(lang)}"` : ""}${styles ? ` style="${styles}"` : ""}>${await render(doc, pds, did, link)}</div>`;
+  const markdown = `<div class="markdown"${lang ? ` lang="${escape(lang)}"` : ""}${styles ? ` style="${styles}"` : ""}>${await render(doc, pds, did, link, req)}</div>`;
   const body = `
     <div class="review-layout">
       ${book ? bookColumn(book) : card ? `<img class="card-image" src="${escape(card)}" alt="">` : ""}
@@ -140,16 +181,18 @@ async function reviewPage(did, rkey) {
     head: `<link rel="${DOCUMENT}" href="${escape(record.uri)}">${typeof doc.site === "string" && doc.site.startsWith("at://") ? `<link rel="${PUBLICATION}" href="${escape(doc.site)}">` : ""}`,
     body,
     wide: Boolean(book),
-  }), 200, 600);
+  }), 200, req.degraded ? FAILED : PAGE, did);
 }
 
-async function publicationPage(did) {
+async function publicationPage(did, req) {
   const publication = await findPublication(did);
-  if (!publication) return notFound();
+  if (!publication) return notFound("text/html", did);
   const pds = await pdsFor(did);
-  if (!pds) return notFound();
+  if (!pds) return notFound("text/html", did);
   const [author, all] = await Promise.all([authorOf(did), listAll(pds, did, DOCUMENT)]);
-  const docs = all
+  // A listing that couldn't be read isn't an empty one: the page says what it has, and is kept only briefly.
+  if (!all) req.degraded = true;
+  const docs = (all ?? [])
     .filter((r) => r.value?.site === publication.uri)
     .sort((a, b) => String(b.value.publishedAt).localeCompare(String(a.value.publishedAt)));
   const items = docs.map((r) => {
@@ -176,7 +219,7 @@ async function publicationPage(did) {
         </div>
       </header>
       ${items ? `<ul class="reviews">${items}</ul>` : `<p class="note">No reviews yet.</p>`}`,
-  }), 200, 600);
+  }), 200, req.degraded ? FAILED : PAGE, did);
 }
 
 /** Who a friend code adds, for someone whose phone opened it without Resenha. Installing Resenha, signing in and
@@ -199,7 +242,7 @@ async function friendPage(did) {
       </header>
       <p class="markdown">${escape(name)} wants to be friends on Resenha. Friends follow each other, and see what the other starts, finishes and reviews.</p>
       <p class="note">Get Resenha, sign in, then open this link again on the same device to add ${escape(name)}.</p>`,
-  }), 200, 600);
+  }), 200, PAGE, did);
 }
 
 /** The line height a review was written with in Resenha: a percentage of the font's own line height (100, 115, 150 or
@@ -236,32 +279,42 @@ function isDid(did) {
     && (/^did:plc:[a-z2-7]{24}$/.test(did) || /^did:web:[a-z0-9.-]+\.[a-z]{2,}$/i.test(did));
 }
 
-/** DID documents, kept an hour: a reader who moves server is found there afterwards. A failed read isn't kept. */
+/** DID documents, kept five minutes: a reader who moves server is found there soon after, and a failed answer
+ *  before then reads the document again (withRecheck). A failed read isn't kept. */
 const didDocuments = new Map();
+const DID_DOCUMENT_LIFETIME_MS = 300_000;
 
 async function didDocument(did) {
   const cached = didDocuments.get(did);
-  if (cached && Date.now() - cached.at < 3600_000) return cached.doc;
+  if (cached && deps.now() - cached.at < DID_DOCUMENT_LIFETIME_MS) return cached.doc;
+  const doc = await readDidDocument(did);
+  if (doc) didDocuments.set(did, { doc, at: deps.now() });
+  return doc;
+}
+
+/** The DID document from the directory, or from the did:web host; null when it can't be read. */
+async function readDidDocument(did) {
   let address;
   if (did.startsWith("did:plc:")) {
     address = `https://plc.directory/${did}`;
   } else {
     const host = did.slice("did:web:".length).toLowerCase();
-    if (!(await isPublicHost(host))) return null;
+    if (!(await isPublicHost(host, { resolve: deps.resolve }))) return null;
     address = `https://${host}/.well-known/did.json`;
   }
-  const doc = await json(address, safeFetchOptions());
-  if (doc) didDocuments.set(did, { doc, at: Date.now() });
-  return doc;
+  return await json(address, safeFetchOptions());
 }
 
 /** The reader's server, only when it's a public https host: a DID document can name any address. */
 async function pdsFor(did) {
-  const doc = await didDocument(did);
+  return await endpointOf(did, await didDocument(did));
+}
+
+async function endpointOf(did, doc) {
   const service = doc?.service?.find((s) => s.id === "#atproto_pds" || s.id === `${did}#atproto_pds`);
   const endpoint = service?.serviceEndpoint;
   if (typeof endpoint !== "string") return null;
-  const origin = await safeOrigin(endpoint);
+  const origin = await safeOrigin(endpoint, { resolve: deps.resolve });
   return origin && endpoint.replace(/\/$/, "").startsWith(origin) ? endpoint.replace(/\/$/, "") : null;
 }
 
@@ -287,7 +340,7 @@ async function authorOf(did) {
  * spacing. Documents written from 1.6.10 carry no ink.resenha.* fields, so their link is found by listing the
  * reader's links for the one whose document is this one. A document that still names its link (ink.resenha.bookReview)
  * is read in one getRecord, falling back to the listing when the link has moved to another key since. */
-async function linkFor(pds, did, documentURI, doc) {
+async function linkFor(pds, did, documentURI, doc, req) {
   let found = null;
   const named = typeof doc?.[LINK] === "string" ? doc[LINK].split("/") : [];
   if (named.length === 5 && named[2] === did && named[3] === LINK && /^[A-Za-z0-9._:~-]{1,512}$/.test(named[4])) {
@@ -296,7 +349,9 @@ async function linkFor(pds, did, documentURI, doc) {
   }
   if (!found) {
     const links = await listAll(pds, did, LINK);
-    found = links.find((r) => r.value?.document === documentURI);
+    // The links couldn't be read: the page goes without its book, and is kept only briefly.
+    if (!links) req.degraded = true;
+    found = links?.find((r) => r.value?.document === documentURI);
   }
   const hiveId = found?.value?.hiveId;
   if (typeof hiveId !== "string" || !/^[A-Za-z0-9_-]{1,64}$/.test(hiveId)) return null;
@@ -330,27 +385,30 @@ function plainTextOf(doc) {
 /** The picture types the proxy passes on. */
 const IMAGE_TYPES = new Set(["image/jpeg", "image/png", "image/gif", "image/webp", "image/avif", "image/heic"]);
 
-/** A picture from an author's account, by its content address. Addresses never change, so it's cached for a year. */
-async function image(did, cid) {
-  if (!isDid(did) || !/^[a-z2-7]{20,80}$/i.test(cid ?? "")) return notFound("text/plain");
-  const pds = await pdsFor(did);
-  if (!pds) return notFound("text/plain");
-  let upstream;
-  try {
-    upstream = await fetch(`${pds}/xrpc/com.atproto.sync.getBlob?did=${encodeURIComponent(did)}&cid=${encodeURIComponent(cid)}`, safeFetchOptions());
-  } catch {
+/** A picture from an author's account, by its content address. Its bytes are checked against the address, which never
+ *  changes, so it's cached for a year. */
+async function image(did, cid, req) {
+  if (!isDid(did) || !/^[a-z2-7]{20,80}$/i.test(cid ?? "")) {
+    req.final = true;
     return notFound("text/plain");
   }
-  if (!upstream.ok) return notFound("text/plain");
+  const pds = await pdsFor(did);
+  if (!pds) return notFound("text/plain");
   // Pictures only, and never SVG: an SVG can carry script, and this answers from resenha.ink itself.
-  const type = (upstream.headers.get("content-type") || "").split(";")[0].trim().toLowerCase();
-  if (!IMAGE_TYPES.has(type)) return notFound("text/plain");
-  const length = Number(upstream.headers.get("content-length") || 0);
-  if (length > 15 * 1024 * 1024) return notFound("text/plain");
-  return new Response(upstream.body, {
+  const blob = await fetchBlob(pds, did, cid, { types: IMAGE_TYPES, requestHost: req.host, fetch: deps.fetch, resolve: deps.resolve });
+  if (!blob.ok) {
+    // Only the server's own failures are worth reading the DID document again for; a picture of the wrong kind,
+    // size or content is the same on any server.
+    if (!["status", "failed", "unsafe"].includes(blob.reason)) req.final = true;
+    return notFound("text/plain");
+  }
+  // Sent as a stream: Netlify's limit for a streamed answer (20 MB) is above the cap, a buffered one's isn't.
+  const bytes = blob.bytes;
+  const body = new ReadableStream({ start(controller) { controller.enqueue(bytes); controller.close(); } });
+  return new Response(body, {
     status: 200,
     headers: {
-      "Content-Type": type,
+      "Content-Type": blob.type,
       "X-Content-Type-Options": "nosniff",
       "Content-Security-Policy": "default-src 'none'; sandbox",
       "Cache-Control": "public, max-age=31536000, immutable",
@@ -407,24 +465,31 @@ async function findPublication(did) {
   const pds = await pdsFor(did);
   if (!pds) return null;
   const expected = `${ORIGIN}/p/${did}`;
-  return (await listAll(pds, did, PUBLICATION)).find((r) => String(r.value?.url).replace(/\/$/, "") === expected) ?? null;
+  return ((await listAll(pds, did, PUBLICATION)) ?? []).find((r) => String(r.value?.url).replace(/\/$/, "") === expected) ?? null;
 }
 
+/** Every record of a collection, or null when a page of the listing couldn't be read: a server that didn't answer
+ *  isn't taken for an empty one. */
 async function listAll(pds, did, collection) {
   const records = [];
   let cursor;
   for (let page = 0; page < 20; page++) {
     const query = `repo=${did}&collection=${collection}&limit=100${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ""}`;
     const result = await json(`${pds}/xrpc/com.atproto.repo.listRecords?${query}`);
-    records.push(...(result?.records ?? []));
-    cursor = result?.cursor;
-    if (!cursor || !result?.records?.length) break;
+    if (!result) return null;
+    records.push(...(result.records ?? []));
+    cursor = result.cursor;
+    if (!cursor || !result.records?.length) break;
   }
   return records;
 }
 
-function blobURL(pds, did, cid) {
-  return `${pds}/xrpc/com.atproto.sync.getBlob?did=${encodeURIComponent(did)}&cid=${encodeURIComponent(cid)}`;
+/** A blob as a link card's picture: the site's own picture route, absolute, as crawlers need. The DID goes in as it
+ *  is, colons and all: Netlify's router doesn't match `/img/:did/:cid` against an escaped `did%3Aplc%3A…`. `isDid`
+ *  and the cid pattern admit nothing a path segment would need escaped. */
+export function cardImage(did, cid) {
+  if (!isDid(did) || typeof cid !== "string" || !/^[a-z2-7]{20,80}$/i.test(cid)) return null;
+  return `${ORIGIN}/img/${did}/${cid}`;
 }
 
 function blueskyPostURL(uri, handle) {
@@ -436,7 +501,7 @@ function blueskyPostURL(uri, handle) {
  *  is followed (it could lead anywhere), and a slow or broken one is a missing answer, never a failed page. */
 async function json(address, options = {}) {
   try {
-    const response = await fetch(address, { headers: { Accept: "application/json" }, ...safeFetchOptions(), ...options });
+    const response = await deps.fetch(address, { headers: outboundHeaders({ Accept: "application/json" }), ...safeFetchOptions(), ...options });
     if (!response.ok) return null;
     return await response.json();
   } catch {
@@ -464,13 +529,16 @@ const markdown = new Marked({
   },
 });
 
-async function render(doc, pds, did, link) {
+async function render(doc, pds, did, link, req) {
   const content = doc.content;
   if (content?.$type === "at.markpub.markdown" && typeof content.text?.markdown === "string") {
     return frameMarkdownCode(markdown.parse(content.text.markdown));
   }
   if (content?.$type === "pub.leaflet.content") {
-    return await renderBlocks(content, { pds, did, images: (cid) => `/img/${did}/${cid}`, galleryImages: Array.isArray(link?.galleryImages) ? link.galleryImages : undefined });
+    return await renderBlocks(content, {
+      pds, did, images: (cid) => `/img/${did}/${cid}`, galleryImages: Array.isArray(link?.galleryImages) ? link.galleryImages : undefined,
+      requestHost: req.host, report: req, fetch: deps.fetch, resolve: deps.resolve,
+    });
   }
   return (doc.textContent ?? "").split(/\n{2,}/).map((p) => `<p>${escape(p).replace(/\n/g, "<br>")}</p>`).join("");
 }
@@ -745,19 +813,43 @@ function getApp() {
 
 // MARK: - Responses
 
-/** Cached at Netlify's edge, and served stale while it refreshes, so most visits never run the function. */
-function cache(seconds) {
+/** How long Netlify's edge keeps each kind of answer, and how long after that it may still serve it while it fetches
+ *  a new one. Pages change when a reader edits or renames; a stale window an hour long keeps a renamed reader's old
+ *  handle for at most about 70 minutes. */
+const PAGE = { sMaxAge: 600, stale: 3600 };
+/** The handle form's redirect: a handle can change hands. */
+const HANDLE_REDIRECT = { sMaxAge: 300, stale: 600 };
+/** Every answer that isn't a whole page: not found, failed, or built with something missing. A failure that came
+ *  while the edge was refreshing a good page replaces it for a minute, never for hours. */
+const FAILED = { sMaxAge: 60, stale: 60 };
+
+/** Cached at Netlify's edge, and served stale while it refreshes, so most visits never run the function. Answers about
+ *  one account carry its DID as a cache tag, so they can be purged together. */
+function cache({ sMaxAge, stale }, did) {
   return {
     "Cache-Control": "public, max-age=60",
-    "Netlify-CDN-Cache-Control": `public, durable, s-maxage=${seconds}, stale-while-revalidate=86400`,
+    "Netlify-CDN-Cache-Control": `public, durable, s-maxage=${sMaxAge}, stale-while-revalidate=${stale}`,
+    ...(did ? { "Netlify-Cache-Tag": did } : {}),
   };
 }
 
-function html(body, status = 200, seconds = 600) {
-  return new Response(body, { status, headers: { "Content-Type": "text/html; charset=utf-8", ...cache(seconds) } });
+function html(body, status = 200, policy = PAGE, did = null) {
+  return new Response(body, { status, headers: { "Content-Type": "text/html; charset=utf-8", ...cache(policy, did) } });
 }
 
-function notFound(type = "text/html") {
+function notFound(type = "text/html", did = null) {
   const body = type === "text/plain" ? "Not found" : page({ title: "Not found · Resenha", body: `<p class="note">There’s nothing here.</p>` });
-  return new Response(body, { status: 404, headers: { "Content-Type": `${type}; charset=utf-8`, ...cache(60) } });
+  return new Response(body, { status: 404, headers: { "Content-Type": `${type}; charset=utf-8`, ...cache(FAILED, did) } });
 }
+
+/** The answer to the site's own fetch of its picture route. Never cached: the cache doesn't tell visitors apart by
+ *  User-Agent, so a cached refusal would reach them too. */
+function refused() {
+  return new Response("Not found", {
+    status: 404,
+    headers: { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store", "Netlify-CDN-Cache-Control": "no-store" },
+  });
+}
+
+/** For tests only: the network the functions use, the DID documents they keep, and the cache values. */
+export const testing = { deps, didDocuments, cache, PAGE, HANDLE_REDIRECT, FAILED, RECHECK_AFTER_MS };
