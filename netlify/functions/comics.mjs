@@ -4,7 +4,7 @@
 // hold series records, and each account's server has its records. This function reads them all, once an hour, and
 // Resenha downloads the result in one request. If an AppView appears, this is the one place to switch to it.
 
-import { safeOrigin, isPublicHost } from "../lib/safe.mjs";
+import { safeOrigin, isPublicHost, outboundHeaders } from "../lib/safe.mjs";
 
 const RELAY = "https://relay1.us-east.bsky.network/xrpc";
 const APPVIEW = "https://public.api.bsky.app/xrpc";
@@ -74,7 +74,11 @@ async function creator(did) {
   if (pds === undefined) return { series: [], failed: true };
   if (!pds) return remember(did, { series: [] });
   const [seriesRecords, chapterRecords] = await Promise.all([listAll(pds, did, SERIES), listAll(pds, did, CHAPTER)]);
-  if (!seriesRecords || !chapterRecords) return { series: [], failed: true };
+  if (!seriesRecords || !chapterRecords) {
+    // The server may be one the creator has left: the next scan reads their DID document afresh.
+    didDocuments.delete(did);
+    return { series: [], failed: true };
+  }
   const chapters = new Map();
   for (const record of chapterRecords) {
     const uri = record.value?.series;
@@ -181,7 +185,8 @@ function isDid(did) {
   return typeof did === "string" && (/^did:plc:[a-z2-7]{24}$/.test(did) || /^did:web:[a-z0-9.-]+\.[a-z]{2,}$/i.test(did));
 }
 
-/** DID documents, kept an hour: a creator who moves to another server is found there by the next scan. */
+/** DID documents, kept an hour, and dropped when the server they name fails a listing: a creator who moves to another
+ *  server is found there by the next scan. */
 const didDocuments = new Map();
 
 /** The creator's server; null when their document names none, undefined when it couldn't be read. */
@@ -219,7 +224,7 @@ async function listAll(pds, did, collection) {
 
 async function json(address) {
   try {
-    const response = await fetch(address, { headers: { Accept: "application/json" }, redirect: "error", signal: AbortSignal.timeout(6000) });
+    const response = await fetch(address, { headers: outboundHeaders({ Accept: "application/json" }), redirect: "error", signal: AbortSignal.timeout(6000) });
     if (!response.ok) return null;
     return await response.json();
   } catch {

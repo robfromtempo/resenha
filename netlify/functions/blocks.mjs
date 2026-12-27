@@ -4,13 +4,18 @@
 // Everything third-party loads only on request: Bluesky posts are drawn here on the server from the public
 // directory, and players (YouTube, Spotify and the like) sit behind a card until the reader taps them.
 
+import { fetchBlob, outboundHeaders } from "../lib/safe.mjs";
+
 const APPVIEW = "https://public.api.bsky.app";
+/** The largest page blob read for a long review. */
+const PAGES_MAX_BYTES = 5 * 1024 * 1024;
 
 /** HTML for the document's content. `images(cid)` gives the address a blob of the author's is served from.
- *  `galleryImages` is the review link's layout for images in galleries (ink.resenha.bookReview). */
-export async function renderBlocks(content, { images, pds, did, galleryImages }) {
-  const pages = await pagesOf(content, pds, did);
-  const ctx = { images, posts: await fetchPosts(collectPostURIs(pages)), galleryLayout: galleryLayoutOf(galleryImages) };
+ *  `galleryImages` is the review link's layout for images in galleries (ink.resenha.bookReview). `report.degraded`
+ *  is set when the document's pages couldn't be read; `requestHost`, `fetch` and `resolve` go to the blob fetch. */
+export async function renderBlocks(content, { images, pds, did, galleryImages, requestHost = null, report = {}, fetch = globalThis.fetch, resolve } = {}) {
+  const pages = await pagesOf(content, pds, did, { requestHost, report, fetch, resolve });
+  const ctx = { images, posts: await fetchPosts(collectPostURIs(pages), fetch), galleryLayout: galleryLayoutOf(galleryImages) };
   const out = [];
   // Positions count every top-level block across the pages, from 0, as the app counts them.
   let position = 0;
@@ -49,22 +54,22 @@ export function blocksPlainText(content) {
 }
 
 /** Large documents keep their pages in a blob the record points at; the inline pages are then a stub. */
-async function pagesOf(content, pds, did) {
+export async function pagesOf(content, pds, did, { requestHost = null, report = {}, fetch = globalThis.fetch, resolve } = {}) {
   const ref = content?.blobPages?.ref?.$link;
   if (ref && pds && did) {
-    try {
-      // The reader's server, checked by the caller; no redirects, a time limit, and nothing over 5 MB parsed.
-      const res = await fetch(`${pds}/xrpc/com.atproto.sync.getBlob?did=${encodeURIComponent(did)}&cid=${encodeURIComponent(ref)}`, {
-        redirect: "error",
-        signal: AbortSignal.timeout(8000),
-      });
-      if (res.ok && Number(res.headers.get("content-length") || 0) <= 5 * 1024 * 1024) {
-        const pages = await res.json();
+    // The reader's server, checked by the caller and again by fetchBlob: one checked redirect, a time limit, nothing
+    // over 5 MB read, and the bytes checked against the blob's CID.
+    const blob = await fetchBlob(pds, did, ref, { maxBytes: PAGES_MAX_BYTES, requestHost, fetch, resolve });
+    if (blob.ok) {
+      try {
+        const pages = JSON.parse(new TextDecoder().decode(blob.bytes));
         if (Array.isArray(pages)) return pages;
+      } catch {
+        // Not pages: fall through to whatever is inline.
       }
-    } catch {
-      // Fall through to whatever is inline.
     }
+    // Whatever is inline is a stub, so the page is missing its text.
+    report.degraded = true;
   }
   return Array.isArray(content?.pages) ? content.pages : [];
 }
@@ -509,12 +514,12 @@ function collectPostURIs(pages) {
   return [...uris];
 }
 
-async function fetchPosts(uris) {
+async function fetchPosts(uris, fetch = globalThis.fetch) {
   const posts = new Map();
   for (let i = 0; i < uris.length; i += 25) {
     const batch = uris.slice(i, i + 25);
     try {
-      const res = await fetch(`${APPVIEW}/xrpc/app.bsky.feed.getPosts?${batch.map((u) => `uris=${encodeURIComponent(u)}`).join("&")}`);
+      const res = await fetch(`${APPVIEW}/xrpc/app.bsky.feed.getPosts?${batch.map((u) => `uris=${encodeURIComponent(u)}`).join("&")}`, { headers: outboundHeaders() });
       if (!res.ok) continue;
       for (const post of (await res.json()).posts ?? []) posts.set(post.uri, post);
     } catch {
