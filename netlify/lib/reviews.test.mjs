@@ -51,6 +51,9 @@ beforeEach(() => {
     blobs: { [OLD]: true, [NEW]: true },
     listings: true,
     cover: null,
+    // The reader's Resenha link for the review, and BookHive's answer to a search by id; none by default.
+    link: null,
+    hive: { books: [] },
   };
   testing.didDocuments.clear();
   testing.deps.now = () => clock;
@@ -61,6 +64,10 @@ beforeEach(() => {
     const json = (body, status = 200) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
     if (url.host === "plc.directory") {
       return json({ id: DID, alsoKnownAs: ["at://reader.example"], service: [{ id: "#atproto_pds", type: "AtprotoPersonalDataServer", serviceEndpoint: world.pds }] });
+    }
+    if (url.host === "bookhive.buzz") {
+      if (url.pathname.endsWith("searchBooks")) return json(world.hive);
+      return json({}, 404);
     }
     if (url.host === "public.api.bsky.app") {
       if (url.pathname.endsWith("getProfile")) return json({ did: DID, handle: "reader.example", displayName: "Reader" });
@@ -87,6 +94,9 @@ beforeEach(() => {
       if (!world.listings || !records) return json({ error: "RepoDeactivated" }, 400);
       if (collection === "site.standard.publication" && records.publication) {
         return json({ records: [{ uri: PUB, value: { name: "Reviews", url: `https://resenha.ink/p/${DID}` } }] });
+      }
+      if (collection === "ink.resenha.bookReview" && world.link) {
+        return json({ records: [{ uri: `at://${DID}/ink.resenha.bookReview/link`, value: { document: `at://${DID}/site.standard.document/3abc`, ...world.link } }] });
       }
       return json({ records: [] });
     }
@@ -296,4 +306,20 @@ test("a long review's pages come through the checked blob fetch; a failure marks
   const refused = {};
   assert.deepEqual(await pagesOf(content, OLD, DID, { fetch: toSite, resolve, report: refused }), []);
   assert.equal(refused.degraded, true);
+});
+
+test("the review page shows only the book asked from BookHive's answer, never its first result", async () => {
+  const titleOf = (html) => html.match(/<h2 class="book-title">([^<]*)<\/h2>/)?.[1] ?? null;
+  world.link = { hiveId: "bk_asked", bookRef: { title: "The Title In The Link", authors: "An Author" } };
+  world.hive = { books: [{ id: "bk_other", title: "Another Book", authors: "Someone Else" }, { id: "bk_asked", title: "The Book Asked", authors: "An Author" }] };
+  assert.equal(titleOf(await (await review()).text()), "The Book Asked");
+  assert.ok(calls.some((c) => c.startsWith("https://bookhive.buzz/xrpc/buzz.bookhive.searchBooks?id=bk_asked")));
+
+  // An answer holding only another book: the link's own reference names it.
+  world.hive = { books: [{ id: "bk_other", title: "Another Book", authors: "Someone Else" }] };
+  assert.equal(titleOf(await (await review()).text()), "The Title In The Link");
+
+  // A malformed answer, with no list of books: the same.
+  world.hive = { book: { id: "bk_asked", title: "The Book Asked" } };
+  assert.equal(titleOf(await (await review()).text()), "The Title In The Link");
 });

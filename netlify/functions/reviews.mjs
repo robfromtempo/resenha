@@ -426,7 +426,9 @@ function hasSpoilers(doc) {
 /** The book in BookHive's catalogue: title, authors, cover and facts. */
 async function bookHiveBook(hiveId) {
   const result = await json(`${BOOKHIVE}/buzz.bookhive.searchBooks?id=${encodeURIComponent(hiveId)}`);
-  const book = result?.books?.[0];
+  // Only the book asked: a search by id can still answer with other books, and the first is not always it.
+  const books = Array.isArray(result?.books) ? result.books : [];
+  const book = books.find((b) => b?.id === hiveId);
   if (!book?.title) return null;
   const cover = [book.cover, book.thumbnail].find((c) => typeof c === "string" && c.startsWith("https://")) ?? null;
   return {
